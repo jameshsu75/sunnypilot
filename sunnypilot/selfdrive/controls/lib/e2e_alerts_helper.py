@@ -5,6 +5,8 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
+import json
+
 from cereal import messaging, custom
 
 from openpilot.common.params import Params
@@ -15,6 +17,13 @@ from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 GREEN_LIGHT_X_THRESHOLD = 30
 LEAD_DEPART_DIST_THRESHOLD = 1.0
 TRIGGER_TIMER_THRESHOLD = 0.3
+RECENT_MOVING_TIME = 2.0  # seconds, green light alert keeps this
+LEAD_DEPART_MIN_STOP_TIME_MIN = 2
+LEAD_DEPART_MIN_STOP_TIME_MAX = 10
+# Local options for the lead departure alert, read from a plain JSON file so no new
+# compiled params are needed on prebuilt release branches. Example:
+#   {"min_stop_time": 5, "while_engaged": true}
+LEAD_DEPART_CONFIG_PATH = "/data/lead_depart_alert.json"
 
 
 class E2EStates:
@@ -36,6 +45,7 @@ class E2EAlertsHelper:
     self.green_light_alert_enabled = self._params.get_bool("GreenLightAlert")
     self.lead_depart_alert = False
     self.lead_depart_alert_enabled = self._params.get_bool("LeadDepartAlert")
+    self.lead_depart_min_stop_time, self.lead_depart_while_engaged = self._read_lead_depart_config()
 
     self.green_light_trigger_timer = 0
     self.lead_depart_trigger_timer = 0
@@ -44,16 +54,33 @@ class E2EAlertsHelper:
 
     self.allowed = False
     self.last_allowed = False
+    self.lead_allowed = False
+    self.last_lead_allowed = False
     self.has_lead = False
 
     self.lead_depart_arm_timer = 0
     self.lead_depart_confirmed_lead = False
     self.lead_depart_armed = False
 
+  @staticmethod
+  def _read_lead_depart_config() -> tuple[float, bool]:
+    min_stop_time = LEAD_DEPART_MIN_STOP_TIME_MIN
+    while_engaged = False
+    try:
+      with open(LEAD_DEPART_CONFIG_PATH) as f:
+        cfg = json.load(f)
+      min_stop_time = int(cfg.get("min_stop_time", LEAD_DEPART_MIN_STOP_TIME_MIN))
+      while_engaged = bool(cfg.get("while_engaged", False))
+    except Exception:
+      pass
+    min_stop_time = max(LEAD_DEPART_MIN_STOP_TIME_MIN, min(LEAD_DEPART_MIN_STOP_TIME_MAX, min_stop_time))
+    return float(min_stop_time), while_engaged
+
   def _read_params(self) -> None:
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
       self.green_light_alert_enabled = self._params.get_bool("GreenLightAlert")
       self.lead_depart_alert_enabled = self._params.get_bool("LeadDepartAlert")
+      self.lead_depart_min_stop_time, self.lead_depart_while_engaged = self._read_lead_depart_config()
 
   def update_alert_trigger(self, sm: messaging.SubMaster):
     CS = sm['carState']
@@ -69,9 +96,16 @@ class E2EAlertsHelper:
 
     if moving:
       self.last_moving_frame = self.frame
-    recent_moving = self.last_moving_frame == -1 or (self.frame - self.last_moving_frame) * DT_MDL < 2.0
+    stopped_time = float('inf') if self.last_moving_frame == -1 else (self.frame - self.last_moving_frame) * DT_MDL
+    recent_moving = self.last_moving_frame == -1 or stopped_time < RECENT_MOVING_TIME
 
+    # Green light alert: unchanged behavior
     self.allowed = not moving and not CS.gasPressed and not CC.enabled and not recent_moving
+
+    # Lead departure alert: adjustable stop time, optional alert while stock ACC holds the car
+    lead_recent_moving = self.last_moving_frame == -1 or stopped_time < self.lead_depart_min_stop_time
+    engaged_blocks = CC.enabled and not self.lead_depart_while_engaged
+    self.lead_allowed = not moving and not CS.gasPressed and not engaged_blocks and not lead_recent_moving
 
     # Green Light Alert
     green_light_trigger = False
@@ -88,12 +122,12 @@ class E2EAlertsHelper:
 
     # Lead Departure Alert
     close_lead_valid = self.has_lead and lead_dRel < 8.0
-    if self.allowed and not self.last_allowed and close_lead_valid:
+    if self.lead_allowed and not self.last_lead_allowed and close_lead_valid:
       self.lead_depart_confirmed_lead = True
-    elif not self.allowed:
+    elif not self.lead_allowed:
       self.lead_depart_confirmed_lead = False
 
-    if self.allowed and self.lead_depart_confirmed_lead and close_lead_valid:
+    if self.lead_allowed and self.lead_depart_confirmed_lead and close_lead_valid:
       self.lead_depart_arm_timer += 1
 
       if self.lead_depart_arm_timer * DT_MDL >= 1.0:
@@ -119,6 +153,7 @@ class E2EAlertsHelper:
       self.lead_depart_trigger_timer = 0
 
     self.last_allowed = self.allowed
+    self.last_lead_allowed = self.lead_allowed
 
     return green_light_trigger, lead_depart_trigger
 
@@ -160,7 +195,7 @@ class E2EAlertsHelper:
     self.lead_depart_state, self.lead_depart_alert = self.update_state_machine(
       self.lead_depart_state,
       self.lead_depart_alert_enabled,
-      self.allowed and self.lead_depart_armed,
+      self.lead_allowed and self.lead_depart_armed,
       lead_depart_trigger
     )
 
