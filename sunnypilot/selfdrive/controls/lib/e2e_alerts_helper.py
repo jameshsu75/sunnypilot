@@ -22,8 +22,14 @@ LEAD_DEPART_MIN_STOP_TIME_MIN = 2
 LEAD_DEPART_MIN_STOP_TIME_MAX = 10
 # Local options for the lead departure alert, read from a plain JSON file so no new
 # compiled params are needed on prebuilt release branches. Example:
-#   {"min_stop_time": 5, "while_engaged": true}
+#   {"min_stop_time": 5, "mode": "acc"}
+# Modes (no file = "stock"):
+#   "stock":    original behavior, alert only while openpilot is not engaged
+#   "acc":      alert only while the car's ACC is active (CRUISE_ACTIVE), incl. ACC hold at a stop
+#   "acc_main": alert only while the ACC main switch is on, active or not
+#   "always":   alert whether or not ACC or openpilot is engaged
 LEAD_DEPART_CONFIG_PATH = "/data/lead_depart_alert.json"
+LEAD_DEPART_MODES = ("stock", "acc", "acc_main", "always")
 
 
 class E2EStates:
@@ -45,7 +51,7 @@ class E2EAlertsHelper:
     self.green_light_alert_enabled = self._params.get_bool("GreenLightAlert")
     self.lead_depart_alert = False
     self.lead_depart_alert_enabled = self._params.get_bool("LeadDepartAlert")
-    self.lead_depart_min_stop_time, self.lead_depart_while_engaged = self._read_lead_depart_config()
+    self.lead_depart_min_stop_time, self.lead_depart_mode = self._read_lead_depart_config()
 
     self.green_light_trigger_timer = 0
     self.lead_depart_trigger_timer = 0
@@ -63,24 +69,31 @@ class E2EAlertsHelper:
     self.lead_depart_armed = False
 
   @staticmethod
-  def _read_lead_depart_config() -> tuple[float, bool]:
+  def _read_lead_depart_config() -> tuple[float, str]:
     min_stop_time = LEAD_DEPART_MIN_STOP_TIME_MIN
-    while_engaged = False
+    mode = "stock"
     try:
       with open(LEAD_DEPART_CONFIG_PATH) as f:
         cfg = json.load(f)
       min_stop_time = int(cfg.get("min_stop_time", LEAD_DEPART_MIN_STOP_TIME_MIN))
-      while_engaged = bool(cfg.get("while_engaged", False))
+      if "mode" in cfg:
+        mode = str(cfg["mode"])
+      elif "while_engaged" in cfg:  # earlier format of this patch
+        mode = "always" if bool(cfg["while_engaged"]) else "stock"
+      else:
+        mode = "acc"
     except Exception:
       pass
+    if mode not in LEAD_DEPART_MODES:
+      mode = "stock"
     min_stop_time = max(LEAD_DEPART_MIN_STOP_TIME_MIN, min(LEAD_DEPART_MIN_STOP_TIME_MAX, min_stop_time))
-    return float(min_stop_time), while_engaged
+    return float(min_stop_time), mode
 
   def _read_params(self) -> None:
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
       self.green_light_alert_enabled = self._params.get_bool("GreenLightAlert")
       self.lead_depart_alert_enabled = self._params.get_bool("LeadDepartAlert")
-      self.lead_depart_min_stop_time, self.lead_depart_while_engaged = self._read_lead_depart_config()
+      self.lead_depart_min_stop_time, self.lead_depart_mode = self._read_lead_depart_config()
 
   def update_alert_trigger(self, sm: messaging.SubMaster):
     CS = sm['carState']
@@ -102,10 +115,17 @@ class E2EAlertsHelper:
     # Green light alert: unchanged behavior
     self.allowed = not moving and not CS.gasPressed and not CC.enabled and not recent_moving
 
-    # Lead departure alert: adjustable stop time, optional alert while stock ACC holds the car
+    # Lead departure alert: adjustable stop time, and which ACC state allows it
     lead_recent_moving = self.last_moving_frame == -1 or stopped_time < self.lead_depart_min_stop_time
-    engaged_blocks = CC.enabled and not self.lead_depart_while_engaged
-    self.lead_allowed = not moving and not CS.gasPressed and not engaged_blocks and not lead_recent_moving
+    if self.lead_depart_mode == "acc":
+      mode_ok = CS.cruiseState.enabled
+    elif self.lead_depart_mode == "acc_main":
+      mode_ok = CS.cruiseState.available
+    elif self.lead_depart_mode == "always":
+      mode_ok = True
+    else:
+      mode_ok = not CC.enabled
+    self.lead_allowed = not moving and not CS.gasPressed and mode_ok and not lead_recent_moving
 
     # Green Light Alert
     green_light_trigger = False
