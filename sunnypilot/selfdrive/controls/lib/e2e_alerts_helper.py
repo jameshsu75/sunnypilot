@@ -71,7 +71,7 @@ class E2EAlertsHelper:
       self.last_moving_frame = self.frame
     recent_moving = self.last_moving_frame == -1 or (self.frame - self.last_moving_frame) * DT_MDL < 2.0
 
-    self.allowed = not moving and not CS.gasPressed and not CC.enabled and not recent_moving
+    self.allowed = not moving and not CS.gasPressed and (not CC.enabled or (standstill and not CC.longActive)) and not recent_moving
 
     # Green Light Alert
     green_light_trigger = False
