@@ -23,13 +23,16 @@ LEAD_DEPART_MIN_STOP_TIME_MAX = 10
 # Local options for the lead departure alert, read from a plain JSON file so no new
 # compiled params are needed on prebuilt release branches. Example:
 #   {"min_stop_time": 5, "mode": "acc"}
-# Modes (no file = "stock"):
+# Without the file this branch uses LEAD_DEPART_DEFAULT_MODE and LEAD_DEPART_DEFAULT_MIN_STOP_TIME.
+# Modes:
 #   "stock":    original behavior, alert only while openpilot is not engaged
 #   "acc":      alert only while the car's ACC is active (CRUISE_ACTIVE), incl. ACC hold at a stop
 #   "acc_main": alert only while the ACC main switch is on, active or not
 #   "always":   alert whether or not ACC or openpilot is engaged
 LEAD_DEPART_CONFIG_PATH = "/data/lead_depart_alert.json"
 LEAD_DEPART_MODES = ("stock", "acc", "acc_main", "always")
+LEAD_DEPART_DEFAULT_MODE = "acc"
+LEAD_DEPART_DEFAULT_MIN_STOP_TIME = 5
 
 
 class E2EStates:
@@ -70,22 +73,20 @@ class E2EAlertsHelper:
 
   @staticmethod
   def _read_lead_depart_config() -> tuple[float, str]:
-    min_stop_time = LEAD_DEPART_MIN_STOP_TIME_MIN
-    mode = "stock"
+    min_stop_time = LEAD_DEPART_DEFAULT_MIN_STOP_TIME
+    mode = LEAD_DEPART_DEFAULT_MODE
     try:
       with open(LEAD_DEPART_CONFIG_PATH) as f:
         cfg = json.load(f)
-      min_stop_time = int(cfg.get("min_stop_time", LEAD_DEPART_MIN_STOP_TIME_MIN))
+      min_stop_time = int(cfg.get("min_stop_time", LEAD_DEPART_DEFAULT_MIN_STOP_TIME))
       if "mode" in cfg:
         mode = str(cfg["mode"])
       elif "while_engaged" in cfg:  # earlier format of this patch
         mode = "always" if bool(cfg["while_engaged"]) else "stock"
-      else:
-        mode = "acc"
     except Exception:
       pass
     if mode not in LEAD_DEPART_MODES:
-      mode = "stock"
+      mode = LEAD_DEPART_DEFAULT_MODE
     min_stop_time = max(LEAD_DEPART_MIN_STOP_TIME_MIN, min(LEAD_DEPART_MIN_STOP_TIME_MAX, min_stop_time))
     return float(min_stop_time), mode
 
